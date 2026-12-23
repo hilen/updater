@@ -1,0 +1,7 @@
+[package]
+name = "update_test"
+
+[dependencies]
+updater = { path = ".." }
+crypto = "1.1.1"
+web = "1.4.3"

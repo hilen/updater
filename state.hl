@@ -1,0 +1,81 @@
+import std.thread
+
+Phase {
+    Idle
+    Checking
+    Available
+    Installing
+    Installed
+    Failed
+}
+
+Updater {
+    settings: Source
+    phase: Phase = Idle
+    offer: Offer? = None
+    failure: Text = ""
+    installed_path: Text = ""
+    received: Atomic<I64> = Atomic.new(0)
+    checks: [Thread<Result<Offer?>>] = []
+    installs: [Thread<Result<Text>>] = []
+}
+
+Updater {
+    busy = phase == Phase.Checking or phase == Phase.Installing
+
+    percent -> I64 = offer {
+        Some(next) 100 * received.load / next.artifact.size
+        None 0
+    }
+
+    begin_check {
+        if busy or phase == Phase.Installed {
+            return
+        }
+        failure = ""
+        offer = None
+        phase = Phase.Checking
+        checks.append(Thread.spawn(settings.clone(), check(a)))
+    }
+
+    begin_install {
+        if phase != Phase.Available {
+            return
+        }
+        bytes = received.clone()
+        bytes.store(0)
+        next = offer!.clone()
+        phase = Phase.Installing
+        installs.append(Thread.spawn(settings.clone(), install(a, next, bytes)))
+    }
+
+    failed(reason: Text) {
+        failure = reason
+        phase = Phase.Failed
+    }
+
+    poll {
+        if phase == Phase.Checking and checks[0].finished {
+            checks.pop!.join {
+                Ok(found) {
+                    offer = found
+                    phase = if offer == None {
+                        Phase.Idle
+                    } else {
+                        Phase.Available
+                    }
+                }
+                Err(reason) { failed(reason) }
+            }
+        }
+        if phase == Phase.Installing and installs[0].finished {
+            installs.pop!.join {
+                Ok(path) {
+                    installed_path = path
+                    phase = Phase.Installed
+                }
+                Err(reason) { failed(reason) }
+            }
+        }
+    }
+}

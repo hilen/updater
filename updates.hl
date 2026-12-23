@@ -1,0 +1,177 @@
+import std.system
+import std.thread
+import std.text
+import std.file
+import std.json
+import std.process
+
+Source {
+    url: Text
+    version: Text
+    key: Text
+}
+
+Artifact {
+    url: Text
+    size: I64
+    sha256: Text
+    sig: Text
+}
+
+Manifest {
+    version: Text
+    notes: Text = ""
+    platforms: [Text: Artifact]
+}
+
+Offer {
+    version: Text
+    notes: Text
+    artifact: Artifact
+}
+
+source(name: Text, version: Text, key: Text) {
+    variable = name.uppercase.replace("-", "_") + "_UPDATE_URL"
+    address = env(variable).value_or("https://get.vladas.xyz/{name}/updater.json")
+    Source { url: address version: version key: key.trim }
+}
+
+platform_key -> Result<Text> {
+    arch = system_info?.architecture
+    if arch == "arm64" {
+        arch = "aarch64"
+    }
+    key = "{platform}-{arch}"
+    if platform == "linux" and not env("APPIMAGE").value_or("").is_empty {
+        key += "-appimage"
+    }
+    Ok(key)
+}
+
+program -> Result<Text> {
+    path = env("APPIMAGE").value_or("")
+    if platform == "linux" and not path.is_empty {
+        return resolve_path(path)
+    }
+    program_path
+}
+
+select_update(body: Text, current: Text, target: Text) -> Result<Offer?> {
+    manifest: Manifest = from_json(body)?
+    if not newer(manifest.version, current)? {
+        return Ok(None)
+    }
+    if not manifest.platforms.contains(target) {
+        return Err("no update for {target}")
+    }
+    artifact = manifest.platforms[target].clone()
+    if artifact.size <= 0 or artifact.size > 1073741824 or artifact.sha256.size != 64 or artifact.sig.size != 128 {
+        return Err("invalid update metadata")
+    }
+    Ok(Some(Offer { version: manifest.version notes: manifest.notes artifact: artifact }))
+}
+
+verify(data: [U8], artifact: Artifact, key: Text) -> Result {
+    if data.is_empty or data.count != artifact.size {
+        return Err("update size mismatch")
+    }
+    if crypto.hex(crypto.sha256(data)?) != artifact.sha256.lowercase {
+        return Err("update checksum mismatch")
+    }
+    raw = crypto.unhex(key.trim)?
+    signature = crypto.unhex(artifact.sig)?
+    if raw.count != 32 or signature.count != 64 or not crypto.ed25519_verify(raw, data, signature)? {
+        return Err("invalid update signature")
+    }
+    Ok
+}
+
+download(url: Text, limit: I64, progress: Atomic<I64>) -> Result<[U8]> {
+    parts = url.split("://")
+    if parts.count != 2 or limit < 1 or limit > 1073741824 {
+        return Err("invalid update request")
+    }
+    path = parts[1].split("/")
+    authority = path[0].split(":")
+    if path.count < 2 or authority.count > 2 or authority[0].is_empty {
+        return Err("invalid update address")
+    }
+    host = authority[0].clone()
+    client = web.https(host.clone())
+    if parts[0] == "http" and (host == "127.0.0.1" or host == "localhost") {
+        client = web.http(host)
+    } else if parts[0] != "https" {
+        return Err("updates require HTTPS")
+    }
+    if authority.count == 2 {
+        if not digits(authority[1]) or authority[1].size > 5 {
+            return Err("invalid port")
+        }
+        client.port = I64(authority[1].number.value_or(0))
+    }
+    client.limits.body = limit
+    client.total_timeout = 180
+    route = "/" + path.slice(1, path.count - 1).join("/")
+    head = client.request_head("GET", route)?
+    stream = client.open_stream.join?
+    stream.write_body(head, [])?
+    response = stream.read_head?
+    if response.status != 200 {
+        return Err("update server returned {response.status}")
+    }
+    data: [U8] = []
+    while stream.more_body? {
+        chunk = stream.read_chunk?
+        if chunk.count > limit - data.count {
+            return Err("update exceeds size limit")
+        }
+        data += chunk
+        progress.store(data.count)
+    }
+    Ok(data)
+}
+
+check(settings: Source) -> Result<Offer?> {
+    body = Text.from_bytes(download(settings.url, 1048576, Atomic.new(0))?)?
+    selected = select_update(body, settings.version, platform_key?)?
+    selected {
+        Some(offer) {
+            if can_replace_file(program?) {
+                return Ok(Some(offer))
+            }
+        }
+        None {}
+    }
+    Ok(None)
+}
+
+install(settings: Source, offer: Offer, progress: Atomic<I64>) -> Result<Text> {
+    if not newer(offer.version, settings.version)? {
+        return Err("update is not newer")
+    }
+    target = program?
+    data = fetch_verified(settings, offer, progress)?
+    replace_file(target, data)?
+    Ok(target)
+}
+
+relaunch(path: Text) -> Result {
+    folder = parent_folder(path)
+    bundle = parent_folder(parent_folder(folder))
+    if platform == "macos" and folder.ends_with("/Contents/MacOS") and bundle.ends_with(".app") {
+        response = capture("/usr/bin/env", ["-i" "/usr/bin/open" "-n" bundle])?
+        if response.code != 0 {
+            return Err(response.errors)
+        }
+    } else {
+        options = ProcessOptions { input: "null" output: "null" errors: "null" detached: true }
+        Child.launch(path, [], options)?;
+    }
+    Ok
+}
+
+fetch_verified(settings: Source, offer: Offer, progress: Atomic<I64>) -> Result<[U8]> {
+    data = download(offer.artifact.url, offer.artifact.size, progress)?
+    verify(data, offer.artifact, settings.key)?
+    Ok(data)
+}

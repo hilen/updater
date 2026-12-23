@@ -1,0 +1,59 @@
+import std.file
+import std.thread
+import std.system
+import std.json
+
+test version_order {
+    expect(newer("1.10.0", "1.9.9")?)
+    expect(newer("1.0.0", "1.0.0-rc.2")?)
+    expect(newer("1.0.0-rc.10", "1.0.0-rc.2")?)
+    expect(not newer("1.2.3+build", "1.2.3")?)
+    expect(not newer("0.1.1", "0.2.0")?)
+    newer("1.02.0", "1.0.0") {
+        Ok(_) { expect(false) }
+        Err(_) {}
+    }
+}
+
+test signed_bytes {
+    seed = crypto.secure_bytes(32)?
+    key = crypto.hex(crypto.ed25519_public(seed)?)
+    bytes = "new program".bytes
+    artifact = Artifact {
+        url: "https://example.org/program"
+        size: bytes.count
+        sha256: crypto.hex(crypto.sha256(bytes)?)
+        sig: crypto.hex(crypto.ed25519_sign(seed, bytes)?)
+    }
+    verify(bytes, artifact, key)?
+    verify(bytes, artifact, crypto.hex(crypto.ed25519_public(crypto.secure_bytes(32)?)?)) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("signature")) }
+    }
+    verify("bad program".bytes, artifact, key) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("checksum")) }
+    }
+    verify("bad".bytes, artifact, key) {
+        Ok { expect(false) }
+        Err(reason) { expect(reason.contains("size")) }
+    }
+}
+
+test replace_and_keep_permissions {
+    path = temp_path(false)?
+    set_permissions(path, 493)?
+    expect(can_replace_file(path))
+    replace_file(path, "replacement".bytes)?
+    expect(read_file(path)? == "replacement" and file_info(path)?.permissions == 493)
+    remove_file(path)?
+    expect(not can_replace_file(path))
+    expect(file_exists(program_path?))
+}
+
+test insecure_host_refused {
+    download("http://example.org/app", 50, Atomic.new(0)) {
+        Ok(_) { expect(false) }
+        Err(reason) { expect(reason.contains("HTTPS")) }
+    }
+}

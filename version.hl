@@ -1,0 +1,88 @@
+import std.text
+
+Version {
+    core: [Text]
+    pre: [Text]
+}
+
+digits(text: Text) {
+    for i = 0..text.size {
+        if text.byte(i) < '0' or text.byte(i) > '9' {
+            return false
+        }
+    }
+    not text.is_empty
+}
+
+identifiers(value: Text, prerelease: Bool) -> Result<[Text]> {
+    parts = value.split(".")
+    for item in parts {
+        if item.is_empty or prerelease and digits(item) and item.size > 1 and item.starts_with("0") {
+            return Err("invalid version identifier")
+        }
+        for i = 0..item.size {
+            c = item.byte(i)
+            if not ('a' <= c <= 'z' or 'A' <= c <= 'Z' or '0' <= c <= '9' or c == '-') {
+                return Err("invalid version character")
+            }
+        }
+    }
+    Ok(parts)
+}
+
+parse_version(value: Text) -> Result<Version> {
+    pieces = value.split("+")
+    if pieces.count > 2 or value.is_empty {
+        return Err("invalid version")
+    }
+    if pieces.count == 2 {
+        identifiers(pieces[1], false)?;
+    }
+    main_parts = pieces[0].split("-")
+    core = main_parts[0].split(".")
+    if core.count != 3 {
+        return Err("expected major.minor.patch")
+    }
+    for number in core {
+        if not digits(number) or number.size > 1 and number.starts_with("0") or number.size > 20 or number.size == 20 and "18446744073709551615" < number {
+            return Err("invalid version number")
+        }
+    }
+    pre: [Text] = []
+    if main_parts.count > 1 {
+        pre = identifiers(main_parts.slice(1, main_parts.count - 1).join("-"), true)?
+    }
+    Ok(Version { core: core pre: pre })
+}
+
+greater(left: Text, right: Text) {
+    if digits(left) != digits(right) {
+        return digits(right)
+    }
+    if digits(left) and left.size != right.size {
+        return left.size > right.size
+    }
+    right < left
+}
+
+newer(candidate: Text, current: Text) -> Result<Bool> {
+    left = parse_version(candidate)?
+    right = parse_version(current)?
+    for i = 0..3 {
+        if left.core[i] != right.core[i] {
+            return Ok(greater(left.core[i], right.core[i]))
+        }
+    }
+    if left.pre.is_empty or right.pre.is_empty {
+        return Ok(left.pre.is_empty and not right.pre.is_empty)
+    }
+    for i = 0..left.pre.count {
+        if i >= right.pre.count {
+            return Ok(true)
+        }
+        if left.pre[i] != right.pre[i] {
+            return Ok(greater(left.pre[i], right.pre[i]))
+        }
+    }
+    Ok(false)
+}

@@ -1,0 +1,7 @@
+[package]
+name = "updater"
+version = "0.1.0"
+
+[dependencies]
+crypto = "1.1.1"
+web = "1.4.3"

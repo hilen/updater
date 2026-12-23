@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+
+[workspace.dependencies]
+hilen-updater = { git = "https://github.com/hilen/test-engine", rev = "df189a43d7018ea0095f0145006ea81ee34974c7" }
+tokio = { version = "1.55", features = ["macros", "rt"] }
+
+[package]
+name = "legacy-client"
+version = "0.1.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+hilen-updater = { workspace = true }
+tokio = { workspace = true }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.deploy]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+strip = true
+
+[profile.deploy-wasm]
+inherits = "deploy"
+strip = false

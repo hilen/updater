@@ -1,0 +1,138 @@
+import std.system
+import std.file
+import std.thread
+import std.net
+import std.json
+import std.time
+
+async serve_fixture(listener: TcpListener, manifest: Text, data: [U8]) -> Result {
+    for name in ["/updater.json" "/program"] {
+        socket = listener.accept_for(10).await?
+        stream = web.plain_stream(socket, web.HttpLimits { body: 1073741824 })
+        head = stream.read_head?
+        if head.target != name {
+            return Err("wrong path")
+        }
+        if name == "/program" {
+            stream.write_body(web.HttpHead { status: 200 }, data)?
+        } else {
+            stream.write_body(web.HttpHead { status: 200 }, manifest.bytes)?
+        }
+    }
+    Ok
+}
+
+exercise -> Result {
+    folder = temp_path(true)?
+    binary = "{folder}/client"
+    copy_file(program_path?, binary)?
+    set_permissions(binary, 493)?
+    seed = crypto.secure_bytes(32)?
+    public = crypto.hex(crypto.ed25519_public(seed)?)
+    data = `#!/bin/sh
+    echo restarted > "$0.started"
+    `.bytes
+    listener = tcp_listen("127.0.0.1", 0)?
+    base = "http://127.0.0.1:{listener.port?}"
+    artifact = updater.Artifact {
+        url: "{base}/program" size: data.count
+        sha256: crypto.hex(crypto.sha256(data)?)
+        sig: crypto.hex(crypto.ed25519_sign(seed, data)?)
+    }
+    manifest = updater.Manifest { version: "1.1.0" platforms: [updater.platform_key?: artifact] }
+    job = spawn serve_fixture(listener, json(manifest), data)
+    result = capture(binary, [base public])?
+    if result.code != 0 {
+        return Err(result.errors)
+    }
+    job.join?
+    for i = 0..200 {
+        if file_exists("{binary}.started") {
+            break
+        }
+        sleep(0.01).join
+    }
+    if read_file("{binary}.started")? != "restarted\n" or file_info(binary)?.permissions != 493 {
+        return Err("wrong executable after swap")
+    }
+    remove_tree(folder)?
+    Ok
+}
+
+main {
+    unset_env("APPIMAGE")?
+    if args.count == 2 and args[0] == "legacy" {
+        legacy_install(args[1])?
+        return
+    }
+    if args.count == 3 and args[0] == "verify" {
+        settings = updater.Source { url: args[1].clone() version: "0.0.0" key: args[2].clone() }
+        release = updater.check(settings)?
+        if release == None {
+            exit(3)
+        }
+        artifact = updater.fetch_verified(settings, release!, Atomic.new(0))?
+        print("verified {artifact.count} bytes")
+        return
+    }
+    if args.is_empty {
+        exercise?
+        print("signed update installed")
+        return
+    }
+    settings = updater.Source { url: "{args[0]}/updater.json" version: "1.0.0" key: args[1].clone() }
+    state = updater.Updater { settings: settings }
+    state.begin_check()
+    while state.busy {
+        sleep(0.01).join
+        state.poll()
+    }
+    if state.phase != updater.Phase.Available {
+        eprint(state.failure)
+        exit(1)
+    }
+    state.begin_install()
+    while state.busy {
+        sleep(0.01).join
+        state.poll()
+    }
+    if state.phase != updater.Phase.Installed or state.percent != 100 {
+        eprint(state.failure)
+        exit(2)
+    }
+    updater.relaunch(state.installed_path)?
+}
+
+legacy_install(path: Text) -> Result {
+    folder = temp_path(true)?
+    binary = "{folder}/legacy"
+    copy_file("tests/legacy/target/release/legacy-client", binary)?
+    set_permissions(binary, 493)?
+    seed = crypto.secure_bytes(32)?
+    public = crypto.hex(crypto.ed25519_public(seed)?)
+    data = read_bytes(path)?
+    listener = tcp_listen("127.0.0.1", 0)?
+    base = "http://127.0.0.1:{listener.port?}"
+    artifact = updater.Artifact {
+        url: "{base}/program" size: data.count
+        sha256: crypto.hex(crypto.sha256(data)?)
+        sig: crypto.hex(crypto.ed25519_sign(seed, data)?)
+    }
+    manifest = updater.Manifest { version: "0.1.2" platforms: [updater.platform_key?: artifact.clone()] }
+    job = spawn serve_fixture(listener, json(manifest), data)
+    result = capture(binary, [base public.clone()])?
+    if result.code != 0 {
+        return Err(result.errors)
+    }
+    job.join?
+    updater.verify(read_bytes(binary)?, artifact, public)?
+    make_folder("{folder}/files")?
+    write_file("{folder}/files/one", "one")?
+    program = capture_with(binary, ["{folder}/files"], folder, ["CLUTTER_HEADLESS": "1"])?
+    if program.code != 0 or not program.output.contains("1 files,") or not program.output.contains("0 errors") {
+        return Err("replacement failed: {program.output} {program.errors}")
+    }
+    print(program.output)
+    remove_tree(folder)?
+    Ok
+}
